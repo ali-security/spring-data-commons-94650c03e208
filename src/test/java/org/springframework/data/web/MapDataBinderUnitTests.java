@@ -17,6 +17,7 @@ package org.springframework.data.web;
 
 import static java.util.Collections.*;
 import static org.assertj.core.api.Assertions.*;
+import static org.springframework.data.util.TypeDiscovererUnitTests.getSizesOfMapsHeldBy;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -32,6 +33,8 @@ import org.springframework.beans.ConfigurablePropertyAccessor;
 import org.springframework.beans.MutablePropertyValues;
 import org.springframework.beans.NotWritablePropertyException;
 import org.springframework.beans.PropertyValues;
+import org.springframework.data.util.ClassTypeInformation;
+import org.springframework.data.util.TypeInformation;
 import org.springframework.expression.spel.SpelEvaluationException;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.format.annotation.DateTimeFormat.ISO;
@@ -95,6 +98,29 @@ class MapDataBinderUnitTests {
 		values.add("somethingWeird", "Value");
 
 		assertThat(bind(values)).isEqualTo(Collections.emptyMap());
+	}
+
+	@Test // GH-3500
+	void doesNotRetainUnknownPropertyNames() {
+
+		TypeInformation<Root> type = ClassTypeInformation.from(Root.class);
+
+		MutablePropertyValues values = new MutablePropertyValues();
+		values.add("foo.firstname", "Dave");
+
+		assertThat(bind(values)).isNotEmpty();
+
+		Map<String, Integer> sizes = getSizesOfMapsHeldBy(type);
+
+		for (int i = 0; i < 1000; i++) {
+
+			MutablePropertyValues unknown = new MutablePropertyValues();
+			unknown.add("unknownProperty" + i, "Value");
+
+			assertThat(bind(unknown)).isEqualTo(Collections.emptyMap());
+		}
+
+		assertThat(getSizesOfMapsHeldBy(type)).isEqualTo(sizes);
 	}
 
 	@Test // DATACMNS-1264
