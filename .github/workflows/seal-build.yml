@@ -1,0 +1,136 @@
+name: seal-build
+
+# Upstream spring-data-commons 2.7.x has no GitHub Actions build/test CI (only
+# project.yml, an issue-triage workflow); it builds on Jenkins (Jenkinsfile:
+# "test: baseline (main/next/LTS)" stages on eclipse-temurin 8 / 11 / 17, each
+# running `./mvnw -s settings.xml clean dependency:list verify -Dsort -U -B`).
+# This workflow mirrors those three stages on GitHub runners via the project's
+# own Maven wrapper (3.8.4). The release jar is uploaded from the JDK 8 leg
+# (published MANIFEST: Build-Jdk-Spec 1.8).
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    name: test baseline (JDK ${{ matrix.java }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ["8", "11", "17"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ matrix.java }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+
+      - name: Maven settings (route retired repo.spring.io repositories to Maven Central)
+        run: |
+          cat > "$RUNNER_TEMP/settings.xml" <<'EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>central-mirror</id>
+                <mirrorOf>*</mirrorOf>
+                <url>https://repo.maven.apache.org/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+
+      - name: Build and test
+        env:
+          MAVEN_OPTS: "-Duser.name=jenkins"
+        run: |
+          ./mvnw -version
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./mvnw -s "$RUNNER_TEMP/settings.xml" -B -e --no-transfer-progress clean verify -Dtest='${{ inputs.test-filter }}' -DfailIfNoTests=false
+          else
+            ./mvnw -s "$RUNNER_TEMP/settings.xml" -B -e --no-transfer-progress clean dependency:list verify -Dsort -U
+          fi
+
+      - name: List skipped tests with reasons
+        if: always()
+        run: |
+          shopt -s nullglob
+          files=(target/surefire-reports/TEST-*.xml)
+          if [ ${#files[@]} -eq 0 ]; then echo "no surefire reports"; exit 0; fi
+          python3 - "${files[@]}" <<'EOF'
+          import os, re, sys, xml.etree.ElementTree as ET
+
+          def assumption(classname, name):
+              # JUnit Assume/assumeThat failures often carry no useful message in
+              # the surefire XML; print the assumption guard from the test source.
+              path = os.path.join("src/test/java", classname.split("$")[0].replace(".", "/") + ".java")
+              # JUnit 5 parameterized names look like "method{Arg, Types}[N]".
+              method = re.sub(r"[\[{(].*$", "", name)
+              if not os.path.exists(path):
+                  return None
+              lines = open(path, encoding="utf-8").read().splitlines()
+              for i, line in enumerate(lines):
+                  if re.search(r"\bvoid\s+" + re.escape(method) + r"\s*\(", line):
+                      for body in lines[i + 1:i + 40]:
+                          if "@Test" in body:
+                              break
+                          if "assume" in body:
+                              return body.strip()
+              return None
+
+          # Why specific parameterized cases trip their assumption guard.
+          KNOWN = {
+              "ClassGeneratingPropertyAccessorFactoryTests.shouldSetAndGetProperty":
+                  "this parameter row is the 'Class in default package' case, which parameters() registers "
+                  "with an empty propertyName (\"\") because the default-package type is only used to check "
+                  "accessor generation, not property get/set; the test guards it with "
+                  "assumeThat(propertyName).isNotEmpty() by design",
+          }
+
+          total = fail = err = skip = 0
+          for f in sys.argv[1:]:
+              root = ET.parse(f).getroot()
+              for tc in root.iter("testcase"):
+                  total += 1
+                  s = tc.find("skipped")
+                  if s is not None:
+                      skip += 1
+                      msg = " ".join((s.get("message") or (s.text or "")).split())
+                      guard = assumption(tc.get("classname"), tc.get("name"))
+                      if guard:
+                          msg = f"{msg} | assumption guard in source: {guard}" if msg else f"JUnit assumption not met on this JDK/parameter: {guard}"
+                      key = tc.get("classname").rsplit(".", 1)[-1] + "." + re.sub(r"[\[{(].*$", "", tc.get("name"))
+                      if key in KNOWN:
+                          msg = f"{msg} | reason: {KNOWN[key]}"
+                      if not tc.get("name"):
+                          # A class-level @Disabled: JUnit 5 reports the whole class as one
+                          # nameless skipped container, and surefire's console line counts it
+                          # inside whichever report file it lands in (here the
+                          # SimpleTypeHolderUnitTests report), not under the class itself.
+                          msg = f"whole test class disabled upstream with @Disabled(\"{msg}\")"
+                          if tc.get("classname") not in os.path.basename(f):
+                              msg += f" (surefire counts this skip in {os.path.basename(f)}; that class itself has no skipped tests)"
+                      print(f"SKIPPED: {tc.get('classname')}.{tc.get('name') or '<class>'} -- {msg or 'no message'}")
+                  elif tc.find("failure") is not None:
+                      fail += 1
+                  elif tc.find("error") is not None:
+                      err += 1
+          print(f"Surefire summary: {total} testcases, {total - skip - fail - err} passed, {fail} failures, {err} errors, {skip} skipped")
+          EOF
+
+      - name: Upload artifact
+        if: matrix.java == '8'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-data-commons-jar
+          path: target/spring-data-commons-2.7.0.jar
+          if-no-files-found: error
